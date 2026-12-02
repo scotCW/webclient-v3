@@ -70,7 +70,8 @@ export class Transport {
       this.sendSeq += 1
       out = nacl.secretbox(bytes, nonceFor(this.sendSeq), this.key)
     }
-    this.ws.send(out)
+    // Our buffers are never SharedArrayBuffers; TypeScript 7 needs that said explicitly.
+    this.ws.send(out as Uint8Array<ArrayBuffer>)
   }
 
   /** Wait for the next message (only valid while onMessage is not set). */
