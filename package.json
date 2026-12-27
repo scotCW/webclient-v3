@@ -15,17 +15,20 @@
     "@xterm/addon-fit": "0.11.0",
     "@xterm/xterm": "6.0.0",
     "fzstd": "0.1.1",
-    "lucide-preact": "1.86.0",
-    "preact": "11.2.0",
+    "lucide-preact": "1.96.0",
+    "preact": "11.3.0",
     "protobufjs": "8.8.1",
     "tweetnacl": "1.0.3"
   },
   "devDependencies": {
     "@babel/core": "7.29.16",
     "@preact/preset-vite": "2.10.6",
-    "rollup-plugin-license": "3.7.2",
-    "typescript": "7.0.2",
-    "vite": "8.4.1",
+    "rollup-plugin-license": "3.8.0",
+    "typescript": "7.1.2",
+    "vite": "8.4.6",
     "vitest": "5.1.2"
+  },
+  "overrides": {
+    "node-html-parser": "9.0.23"
   }
 }
