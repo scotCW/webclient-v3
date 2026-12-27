@@ -105,6 +105,32 @@ function splitHost(server: string, defaultPort: number): [string, number] {
   return [s, defaultPort]
 }
 
+/** Host name of a configured server, given as host[:port] or a ws(s):// URL. */
+function hostOf(server: string): string {
+  if (/^wss?:\/\//.test(server)) {
+    try {
+      return new URL(server).hostname.toLowerCase()
+    } catch {
+      return ''
+    }
+  }
+  return splitHost(server, 0)[0].toLowerCase()
+}
+
+/**
+ * The relay to use. The ID server passes on whatever relay the remote device
+ * names, so that name is only trusted when it is the ID server's own host.
+ * Returns null when it is another host and no relay is configured.
+ */
+export function chooseRelay(server: Pick<ServerConfig, 'idServer' | 'relayServer'>, named: string): string | null {
+  if (server.relayServer) return server.relayServer
+  // Without its port, which is the ID server's and not the relay's.
+  if (!named) return /^wss?:\/\//.test(server.idServer) ? server.idServer : splitHost(server.idServer, 0)[0]
+  // Only a plain host[:port] may come from outside, never a URL or path.
+  if (!/^([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:\d{1,5})?$/.test(named)) return null
+  return hostOf(named) === hostOf(server.idServer) ? named : null
+}
+
 /**
  * WebSocket URL for the ID server or a relay. Pages served over https must use
  * wss, which these servers only offer behind a TLS reverse proxy at

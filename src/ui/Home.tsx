@@ -15,7 +15,8 @@ import {
 } from '../api/client'
 import { loadServerConfig } from '../core/config'
 import { hasWebCodecs } from '../core/video'
-import { PeerRecord, favorites, forgetPeer, recentPeers, savedPassword, setFavorite } from '../store/prefs'
+import { PeerRecord, clearSavedPasswords, favorites, forgetPeer, recentPeers, savedPassword, setFavorite } from '../store/prefs'
+import { Dialog } from './components/Dialog'
 import { cleanPeerId, useApp } from './state'
 
 type ListTab = 'recent' | 'favorites' | 'ab' | 'devices'
@@ -42,6 +43,8 @@ export function Home(props: { revision: number }) {
   const [devices, setDevices] = useState<PeerCardData[] | null>(null)
   const [listError, setListError] = useState('')
   const [, setTick] = useState(0)
+  /** device whose saved password the user may want to put in the address book */
+  const [adding, setAdding] = useState<PeerCardData | null>(null)
   const server = loadServerConfig()
 
   useEffect(() => {
@@ -135,6 +138,26 @@ export function Home(props: { revision: number }) {
     return devices
   }, [tab, recent, favs, abPeers, devices])
 
+  const addToAddressBook = async (c: PeerCardData, withPassword: boolean) => {
+    setAdding(null)
+    try {
+      const guid = await personalAddressBook()
+      await addPeerToAddressBook(guid, {
+        id: c.id,
+        alias: c.alias,
+        hostname: c.hostname,
+        username: c.username,
+        platform: c.platform,
+        hash: withPassword ? (savedPassword(c.id) ?? undefined) : undefined,
+        tags: [],
+      })
+      setListError('')
+      setTab('ab')
+    } catch (e) {
+      setListError(e instanceof Error ? e.message : String(e))
+    }
+  }
+
   const connect = (kind: 'remote' | 'file' | 'terminal', id = peerId, hash?: string) => {
     const clean = cleanPeerId(id)
     if (!clean) return
@@ -174,6 +197,8 @@ export function Home(props: { revision: number }) {
               <button
                 class="btn"
                 onClick={async () => {
+                  // They work like the real passwords, so do not leave them for the next person.
+                  clearSavedPasswords()
                   await logout().catch(() => undefined)
                   setUser(null)
                   app.refreshHome()
@@ -266,24 +291,7 @@ export function Home(props: { revision: number }) {
                   removable={tab === 'recent'}
                   onAddToAddressBook={
                     user && (tab === 'recent' || tab === 'favorites')
-                      ? async () => {
-                          try {
-                            const guid = await personalAddressBook()
-                            await addPeerToAddressBook(guid, {
-                              id: c.id,
-                              alias: c.alias,
-                              hostname: c.hostname,
-                              username: c.username,
-                              platform: c.platform,
-                              hash: savedPassword(c.id) ?? undefined,
-                              tags: [],
-                            })
-                            setListError('')
-                            setTab('ab')
-                          } catch (e) {
-                            setListError(e instanceof Error ? e.message : String(e))
-                          }
-                        }
+                      ? () => (savedPassword(c.id) ? setAdding(c) : void addToAddressBook(c, false))
                       : undefined
                   }
                   onConnect={(kind) => connect(kind, c.id, c.hash)}
@@ -301,6 +309,30 @@ export function Home(props: { revision: number }) {
           )}
         </section>
       </main>
+      {adding && (
+        <Dialog title="Add to address book" onClose={() => setAdding(null)}>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              const box = (e.currentTarget as HTMLFormElement).elements.namedItem('withPassword') as HTMLInputElement
+              void addToAddressBook(adding, box.checked)
+            }}
+          >
+            <label class="check">
+              <input type="checkbox" name="withPassword" /> Also store this device's saved password on the server
+            </label>
+            <p class="muted">Anyone who can read your address book could then connect to {adding.name}.</p>
+            <div class="buttons">
+              <button type="button" class="btn" onClick={() => setAdding(null)}>
+                Cancel
+              </button>
+              <button type="submit" class="btn primary">
+                Add
+              </button>
+            </div>
+          </form>
+        </Dialog>
+      )}
     </div>
   )
 }

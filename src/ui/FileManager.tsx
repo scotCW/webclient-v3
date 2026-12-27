@@ -4,7 +4,7 @@ import { FileBrowser, RemoteEntry, Transfer } from '../core/files'
 import { FileType } from '../core/proto'
 import { formatBytes } from '../core/util'
 import { SessionTab, useApp } from './state'
-import { SessionOverlay, useSession } from './useSession'
+import { InsecureBanner, SessionOverlay, useSession } from './useSession'
 
 /** Collect files (with relative paths) from a drop, including folders. */
 async function filesFromDrop(dt: DataTransfer): Promise<{ file: File; name: string }[]> {
@@ -36,7 +36,7 @@ async function filesFromDrop(dt: DataTransfer): Promise<{ file: File; name: stri
 export function FileManager(props: { tab: SessionTab; active: boolean }) {
   const app = useApp()
   const [attempt, setAttempt] = useState(0)
-  const { session, phase, status, closedReason, peer, loginUi } = useSession(props.tab, attempt)
+  const { session, phase, status, closedReason, peer, loginUi, insecure } = useSession(props.tab, attempt)
   const browser = useRef<FileBrowser | null>(null)
   const [path, setPath] = useState('')
   const [pathInput, setPathInput] = useState('')
@@ -302,6 +302,7 @@ export function FileManager(props: { tab: SessionTab; active: boolean }) {
           })}
         </div>
       )}
+      {insecure && <InsecureBanner />}
       {props.active && loginUi}
     </div>
   )

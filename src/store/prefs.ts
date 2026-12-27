@@ -127,6 +127,16 @@ export function setSavedPassword(id: string, hashB64: string | null) {
   set(scoped('passwords'), all)
 }
 
+/** Forget every remembered device password of the current account (and of share links). */
+export function clearSavedPasswords() {
+  try {
+    localStorage.removeItem(scoped('passwords'))
+    localStorage.removeItem('v3:passwords')
+  } catch {
+    /* storage unavailable */
+  }
+}
+
 export function setPeerAlias(id: string, alias: string) {
   const list = recentPeers()
   const p = list.find((x) => x.id === id)

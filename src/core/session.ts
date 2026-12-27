@@ -1,9 +1,9 @@
 // One connection to a peer: login, then the running session.
-import { decompress } from 'fzstd'
 import { AudioPlayer } from './audio'
 import { CLIENT_VERSION, ServerConfig } from './config'
 import { ConnectError, connectToPeer } from './connect'
 import { cursorFromData } from './cursor'
+import { decompress } from './decompress'
 import { MouseType, controlKeyEvent, mouseMask } from './input'
 import { BoolOption, ClipboardFormat, ConnType, ImageQuality, Msg, PreferCodec, decodeMessage, encodeMessage } from './proto'
 import type { Transport } from './transport'
@@ -40,6 +40,8 @@ export interface PeerSummary {
 
 type Events = {
   status: [string]
+  /** the session would not be end-to-end encrypted; call answerInsecure() to go on or stop */
+  insecure: []
   password: [wrong: boolean]
   twoFactor: [wrong: boolean]
   ready: [PeerSummary]
@@ -79,6 +81,9 @@ const PREFER: Record<string, number> = {
   h265: PreferCodec.H265,
 }
 
+/** largest clipboard text accepted after decompression */
+const MAX_CLIPBOARD = 32 << 20
+
 const yesNo = (on: boolean) => (on ? BoolOption.Yes : BoolOption.No)
 
 export class Session extends Emitter<Events> {
@@ -89,6 +94,7 @@ export class Session extends Emitter<Events> {
   private pending: { hash: Uint8Array; remember: boolean; fromStore: boolean } | null = null
   private loggedIn = false
   private closed = false
+  private insecureAnswer: ((goOn: boolean) => void) | null = null
   private streams = new Map<number, VideoStream>()
   private cursors = new Map<number, string>()
   private audio = new AudioPlayer()
@@ -113,7 +119,7 @@ export class Session extends Emitter<Events> {
   async start() {
     const connType = this.kind === 'file' ? ConnType.FILE_TRANSFER : this.kind === 'terminal' ? ConnType.TERMINAL : ConnType.DEFAULT
     try {
-      const link = await connectToPeer(this.server, this.peerId, connType, this.token, (s) => this.emit('status', s))
+      const link = await connectToPeer(this.server, this.peerId, connType, this.token, (s) => this.emit('status', s), () => this.askInsecure())
       if (this.closed) {
         link.transport.close()
         return
@@ -126,6 +132,20 @@ export class Session extends Emitter<Events> {
     } catch (e) {
       this.finish(e instanceof ConnectError || e instanceof Error ? e.message : String(e))
     }
+  }
+
+  private askInsecure(): Promise<boolean> {
+    if (this.closed) return Promise.resolve(false)
+    return new Promise((resolve) => {
+      this.insecureAnswer = resolve
+      this.emit('insecure')
+    })
+  }
+
+  /** The user's decision after an `insecure` event. */
+  answerInsecure(goOn: boolean) {
+    this.insecureAnswer?.(goOn)
+    this.insecureAnswer = null
   }
 
   // ------------------------------------------------------------- login
@@ -303,7 +323,7 @@ export class Session extends Emitter<Events> {
     let content: Uint8Array = cb.content ?? new Uint8Array()
     if (cb.compress) {
       try {
-        content = decompress(content)
+        content = decompress(content, MAX_CLIPBOARD)
       } catch {
         return
       }
@@ -497,6 +517,7 @@ export class Session extends Emitter<Events> {
   private finish(reason: string) {
     if (this.closed) return
     this.closed = true
+    this.answerInsecure(false)
     for (const s of this.streams.values()) s.close()
     this.streams.clear()
     this.audio.close()

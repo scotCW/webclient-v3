@@ -1,6 +1,8 @@
 // Remote cursor shapes, applied as CSS cursors on the session canvas.
-import { decompress } from 'fzstd'
+import { decompress } from './decompress'
 import type { Msg } from './proto'
+
+const MAX_SIDE = 1024
 
 export interface CursorShape {
   css: string
@@ -11,9 +13,10 @@ export function cursorFromData(cd: Msg): CursorShape | null {
   const width = cd.width ?? 0
   const height = cd.height ?? 0
   if (!width || !height || !cd.colors?.length) return { css: 'none' }
+  if (width > MAX_SIDE || height > MAX_SIDE) return null
   let rgba: Uint8Array
   try {
-    rgba = decompress(cd.colors)
+    rgba = decompress(cd.colors, MAX_SIDE * MAX_SIDE * 4)
   } catch {
     rgba = cd.colors
   }

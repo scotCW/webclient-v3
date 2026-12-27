@@ -10,11 +10,13 @@ export interface SessionTab {
   /** password from a share link / address book: base64 salted hash or plain text */
   preset?: { hash?: string; plain?: string }
   /** server settings for this session only (share links can point at another server) */
-  server?: { idServer: string; key: string }
+  server?: { idServer: string; key: string; relayServer: string }
+  /** opened from a share link: never uses the signed-in account */
+  shared?: boolean
 }
 
 export interface AppActions {
-  open(kind: SessionKind, peerId: string, opts?: { title?: string; preset?: SessionTab['preset']; server?: SessionTab['server'] }): void
+  open(kind: SessionKind, peerId: string, opts?: { title?: string; preset?: SessionTab['preset']; server?: SessionTab['server']; shared?: boolean }): void
   close(key: string): void
   rename(key: string, title: string): void
   openSettings(): void

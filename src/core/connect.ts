@@ -1,7 +1,7 @@
 // Reaching a peer: ask the ID server for a relay session, join the relay, and
 // agree on an end-to-end session key with the peer.
 import nacl from 'tweetnacl'
-import { CLIENT_VERSION, ServerConfig, wsUrl } from './config'
+import { CLIENT_VERSION, ServerConfig, chooseRelay, wsUrl } from './config'
 import {
   ConnType,
   NatType,
@@ -40,6 +40,8 @@ export async function connectToPeer(
   connType: ConnTypeValue,
   token: string,
   onStatus: (text: string) => void,
+  /** asked when a server key is configured but the session cannot be encrypted */
+  allowPlaintext: () => Promise<boolean> = async () => false,
 ): Promise<PeerLink> {
   if (!server.idServer) throw new ConnectError('No ID server configured. Open Settings to set one.')
 
@@ -68,25 +70,25 @@ export async function connectToPeer(
   }
 
   onStatus('Connecting to relay…')
-  const relayServer = server.relayServer || relay.relayServer || server.idServer
+  const relayServer = chooseRelay(server, relay.relayServer)
+  if (!relayServer) {
+    throw new ConnectError(`The remote device asked for a relay that is not configured here (${relay.relayServer.slice(0, 80)}). If you trust it, set it as the relay server in Settings.`)
+  }
   const transport = await Transport.open(wsUrl(relayServer, 'relay')).catch((e: Error) => {
     throw new ConnectError(`Cannot reach the relay server: ${e.message}`)
   })
-  transport.send(
-    encodeRendezvous({
-      request_relay: {
-        id: peerId,
-        uuid: relay.uuid,
-        licence_key: server.key,
-        conn_type: connType,
-        token,
-      },
-    }),
-  )
-
-  onStatus('Securing connection…')
-  const secure = await secureSession(transport, peerId, server.key, relay.pk)
-  return { transport, secure, peerVersion: relay.version }
+  try {
+    // No account token here: relays do not need it and must not learn it.
+    transport.send(encodeRendezvous({ request_relay: { id: peerId, uuid: relay.uuid, licence_key: server.key, conn_type: connType } }))
+    onStatus('Securing connection…')
+    const secure = await secureSession(transport, peerId, server.key, relay.pk, async () => {
+      if (server.key && !(await allowPlaintext())) throw new ConnectError('Stopped: the connection could not be encrypted.')
+    })
+    return { transport, secure, peerVersion: relay.version }
+  } catch (e) {
+    transport.close()
+    throw e
+  }
 }
 
 async function waitForRelay(t: Transport) {
@@ -113,8 +115,10 @@ async function waitForRelay(t: Transport) {
  * The peer then sends its session key signed with that identity key; we reply
  * with a fresh symmetric key sealed to it, and both sides switch to secretbox.
  * Without a server key nothing can be verified and the session stays plain.
+ * `beforePlain` runs before every fallback to plaintext and throws to refuse it:
+ * a relay or ID server can cause the fallback on purpose.
  */
-async function secureSession(t: Transport, peerId: string, serverKey: string, signedIdPk?: Uint8Array): Promise<boolean> {
+async function secureSession(t: Transport, peerId: string, serverKey: string, signedIdPk: Uint8Array | undefined, beforePlain: () => Promise<void>): Promise<boolean> {
   let serverPk: Uint8Array | null = null
   try {
     if (serverKey) serverPk = fromBase64(serverKey)
@@ -130,18 +134,21 @@ async function secureSession(t: Transport, peerId: string, serverKey: string, si
     }
   }
   if (!identityPk) {
+    await beforePlain()
     t.send(encodeMessage({}))
     return false
   }
 
   const first = decodeMessage(await t.recv(20000))
   if (first.union !== 'signed_id') {
+    await beforePlain()
     t.send(encodeMessage({}))
     return false
   }
   const opened = nacl.sign.open(first.signed_id.id ?? new Uint8Array(), identityPk)
   const idpk = opened ? decodeIdPk(opened) : null
   if (!idpk || idpk.id !== peerId || idpk.pk?.length !== 32) {
+    await beforePlain()
     t.send(encodeMessage({ public_key: {} }))
     return false
   }

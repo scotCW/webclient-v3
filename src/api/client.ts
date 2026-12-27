@@ -40,6 +40,7 @@ export interface GroupPeer {
 
 export interface SharedPeer {
   idServer: string
+  relayServer: string
   key: string
   peerId: string
   /** plain one-time password or a base64 salted hash */
@@ -175,7 +176,9 @@ export async function login(username: string, password: string): Promise<ApiUser
 
 /** Start an OIDC login: returns the URL to open and a code to poll with. */
 export async function oidcStart(op: string): Promise<{ url: string; code: string }> {
-  return request('POST', '/api/oidc/auth', { op, id: myId(), uuid: myId(), deviceInfo: deviceInfo() }, false)
+  const res = await request<{ url: string; code: string }>('POST', '/api/oidc/auth', { op, id: myId(), uuid: myId(), deviceInfo: deviceInfo() }, false)
+  if (!/^https?:\/\//i.test(res.url ?? '')) throw new ApiError('The account server returned an invalid sign-in address')
+  return res
 }
 
 /** Poll an OIDC login; resolves null while it is still pending. */
@@ -272,6 +275,7 @@ export async function resolveShareToken(token: string): Promise<SharedPeer> {
   const res = await request<{
     data?: {
       id_server?: string
+      relay_server?: string
       key?: string
       peer?: { tmppwd?: string; info?: { id?: string; hostname?: string; username?: string; platform?: string; hash?: string } }
     }
@@ -281,6 +285,7 @@ export async function resolveShareToken(token: string): Promise<SharedPeer> {
   if (!info.id) throw new ApiError('This share link is invalid or has expired')
   return {
     idServer: d.id_server ?? '',
+    relayServer: d.relay_server ?? '',
     key: d.key ?? '',
     peerId: info.id,
     password: d.peer?.tmppwd || info.hash || '',

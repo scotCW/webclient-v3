@@ -888,3 +888,19 @@ textarea:focus {
 .signin-card {
   width: min(400px, 100%);
 }
+
+.insecure-banner {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+  color: #fff;
+  background: var(--danger);
+  border-top-right-radius: 6px;
+  pointer-events: none;
+}

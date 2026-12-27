@@ -43,6 +43,8 @@ export function SignInForm(props: { onSignedIn: (user: ApiUser) => void; onCance
     try {
       const { url, code } = await oidcStart(op)
       const popup = window.open(url, '_blank', 'popup,width=520,height=680')
+      // The sign-in site must not be able to navigate this tab.
+      if (popup) popup.opener = null
       polling.current = true
       setBusy(true)
       const started = Date.now()

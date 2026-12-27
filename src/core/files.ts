@@ -1,5 +1,5 @@
 // Remote file browsing and transfers over a file-transfer session.
-import { decompress } from 'fzstd'
+import { decompress } from './decompress'
 import { FileType, Msg } from './proto'
 import type { Session } from './session'
 import { Emitter } from './util'
@@ -31,6 +31,19 @@ type Events = {
 }
 
 const BLOCK = 128 * 1024
+/** largest file block accepted after decompression (peers send 128 KiB) */
+const MAX_BLOCK_OUTPUT = 16 << 20
+
+/**
+ * Split a file name sent by the peer into path parts, refusing anything that
+ * is not a plain relative path. The peer is not trusted to choose locations.
+ */
+export function safeParts(name: string): string[] {
+  const parts = name.split(/[\\/]/)
+  const bad = parts.some((p) => !p || p === '.' || p === '..') || name.includes('\0') || /^[A-Za-z]:/.test(name)
+  if (bad) throw new Error(`The remote side sent an unsafe file name: ${name.slice(0, 80) || '(empty)'}`)
+  return parts
+}
 
 const isDirType = (t: number) => t === FileType.Dir || t === FileType.DirLink || t === FileType.DirDrive
 
@@ -48,29 +61,47 @@ function toEntry(e: Msg): RemoteEntry {
 
 /** Where downloaded files are written. */
 interface Sink {
-  open(relativePath: string): Promise<{ write(data: Uint8Array): Promise<void>; close(): Promise<void> }>
+  open(path: string[]): Promise<Writer>
+}
+
+interface Writer {
+  write(data: Uint8Array): Promise<void>
+  close(): Promise<void>
+  /** drop what was written, leaving any existing file as it was */
+  abort(): Promise<void>
 }
 
 /** Writes into a folder chosen with the File System Access API. */
 function directorySink(root: FileSystemDirectoryHandle): Sink {
   return {
-    async open(relativePath) {
-      const parts = relativePath.split(/[\\/]+/).filter(Boolean)
+    async open(parts) {
       let dir = root
       for (const p of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(p, { create: true })
-      const handle = await dir.getFileHandle(parts[parts.length - 1] || 'download', { create: true })
+      const handle = await dir.getFileHandle(parts[parts.length - 1], { create: true })
       const writable = await handle.createWritable()
       return {
         write: (data) => writable.write(data as BufferSource),
         close: () => writable.close(),
+        abort: () => writable.abort(),
       }
     },
   }
 }
 
+/** Whether a folder already has an entry with this name (a file or a folder). */
+async function hasEntry(dir: FileSystemDirectoryHandle, name: string): Promise<boolean> {
+  const found = (e: unknown) => {
+    const kind = (e as DOMException).name
+    if (kind === 'NotFoundError') return false
+    if (kind === 'TypeMismatchError') return true
+    throw e
+  }
+  return dir.getFileHandle(name).then(() => true, found)
+}
+
 /** Fallback: collect each file in memory and hand it to the browser's downloads. */
 const blobSink: Sink = {
-  async open(relativePath) {
+  async open(parts) {
     const chunks: Uint8Array[] = []
     return {
       write: async (data) => {
@@ -80,9 +111,12 @@ const blobSink: Sink = {
         const url = URL.createObjectURL(new Blob(chunks as BlobPart[]))
         const a = document.createElement('a')
         a.href = url
-        a.download = relativePath.split(/[\\/]/).pop() || 'download'
+        a.download = parts[parts.length - 1]
         a.click()
         setTimeout(() => URL.revokeObjectURL(url), 30000)
+      },
+      abort: async () => {
+        chunks.length = 0
       },
     }
   },
@@ -93,8 +127,13 @@ interface DownloadJob {
   transfer: Transfer
   files: RemoteEntry[]
   sink: Sink
-  current: { num: number; writer: Awaited<ReturnType<Sink['open']>> } | null
-  singleName: string
+  current: { num: number; writer: Writer } | null
+  /** file numbers below this are finished and may not be written again */
+  nextNum: number
+  /** name for a single-file download; null for a folder, whose listing has the names */
+  singleName: string | null
+  /** blocks are written strictly one after another */
+  queue: Promise<void>
 }
 
 interface UploadJob {
@@ -102,6 +141,8 @@ interface UploadJob {
   transfer: Transfer
   files: { file: File; name: string }[]
   next: number
+  /** the user's answer about files that already exist remotely, once asked */
+  overwrite?: boolean
 }
 
 export class FileBrowser extends Emitter<Events> {
@@ -112,7 +153,11 @@ export class FileBrowser extends Emitter<Events> {
   showHidden = false
   private unsubscribe: () => void
 
-  constructor(private session: Session) {
+  constructor(
+    private session: Session,
+    /** asks the user a yes/no question */
+    private ask: (question: string) => boolean = (q) => confirm(q),
+  ) {
     super()
     this.unsubscribe = session.on('file', (fr) => this.onResponse(fr))
   }
@@ -178,17 +223,25 @@ export class FileBrowser extends Emitter<Events> {
     const picker = (window as unknown as { showDirectoryPicker?: (o?: unknown) => Promise<FileSystemDirectoryHandle> }).showDirectoryPicker
     if (picker) {
       try {
+        safeParts(name)
         const root = await picker({ mode: 'readwrite', id: 'webclient-downloads' })
+        if (await hasEntry(root, name)) {
+          const question = isDir
+            ? `“${name}” already exists in that folder. Download into it and replace files that have the same names?`
+            : `“${name}” already exists in that folder. Replace it?`
+          if (!this.ask(question)) return
+        }
         sink = directorySink(isDir ? await root.getDirectoryHandle(name, { create: true }) : root)
       } catch (e) {
-        if ((e as DOMException).name === 'AbortError') return
+        if ((e as DOMException).name !== 'AbortError') this.emit('error', e instanceof Error ? e.message : String(e))
+        return
       }
     } else if (isDir) {
       this.emit('error', 'This browser can only download folders file by file; each file will be saved separately.')
     }
     const id = this.nextId++
     const transfer: Transfer = { id, direction: 'download', label: name, totalBytes: 0, doneBytes: 0, fileCount: 0, state: 'running' }
-    this.jobs.set(id, { kind: 'download', transfer, files: [], sink, current: null, singleName: name })
+    this.jobs.set(id, { kind: 'download', transfer, files: [], sink, current: null, nextNum: 0, singleName: isDir ? null : name, queue: Promise.resolve() })
     this.emit('transfer', transfer)
     this.session.fileAction({ send: { id, path, include_hidden: this.showHidden, file_num: 0 } })
   }
@@ -236,11 +289,12 @@ export class FileBrowser extends Emitter<Events> {
         this.onDigest(fr.digest)
         break
       case 'block':
-        void this.onBlock(fr.block)
+        this.onBlock(fr.block)
         break
       case 'done': {
         const job = this.jobs.get(fr.done.id)
-        if (job) void this.completeDownload(job)
+        if (job?.kind === 'download') job.queue = job.queue.then(() => this.completeDownload(job))
+        else if (job) this.finish(job, 'done')
         break
       }
       case 'error': {
@@ -260,6 +314,17 @@ export class FileBrowser extends Emitter<Events> {
     const job = this.jobs.get(d.id)
     const entries: RemoteEntry[] = (d.entries ?? []).map(toEntry)
     if (job?.kind === 'download' && job.files.length === 0) {
+      try {
+        if (job.singleName !== null) {
+          // One file was asked for. Its listing has no name, and one that has is ignored.
+          if (entries.length > 1) throw new Error('The remote side offered more files than requested')
+        } else {
+          entries.forEach((e) => safeParts(e.name))
+        }
+      } catch (e) {
+        this.fail(job, e)
+        return
+      }
       // The listing of every file in a download job.
       job.files = entries
       job.transfer.fileCount = entries.length
@@ -281,54 +346,67 @@ export class FileBrowser extends Emitter<Events> {
       // Always fetch the whole file; the browser has no local copy to resume from.
       this.session.fileAction({ send_confirm: { id: dg.id, file_num: dg.file_num ?? 0, offset_blk: 0 } })
     } else {
-      // The remote file already exists and differs: overwrite it.
+      // The remote file already exists and differs.
+      const num: number = dg.file_num ?? 0
+      if (!job.files[num]) return
+      job.overwrite ??= this.ask(
+        `“${job.files[num].name}” already exists on the remote device. Replace it${job.files.length > 1 ? ', and any other files in this upload that already exist' : ''}?`,
+      )
+      if (!job.overwrite) {
+        this.session.fileAction({ send_confirm: { id: dg.id, file_num: num, skip: true } })
+        this.skipUpload(job, num)
+        return
+      }
       this.session.fileAction({ send_confirm: { id: dg.id, file_num: dg.file_num ?? 0, offset_blk: 0 } })
       void this.sendFile(job, dg.file_num ?? 0)
     }
   }
 
-  private async onBlock(b: Msg) {
+  private onBlock(b: Msg) {
     const job = this.jobs.get(b.id)
-    if (!job || job.kind !== 'download') return
-    const num: number = b.file_num ?? 0
-    let data: Uint8Array = b.data ?? new Uint8Array()
-    if (b.compressed && data.length) data = decompress(data)
-    try {
-      if (job.current && job.current.num !== num) {
-        await job.current.writer.close()
-        job.current = null
-      }
-      if (!job.current) {
-        const entry = job.files[num]
-        const name = entry?.name || job.singleName
-        job.current = { num, writer: await job.sink.open(name) }
-      }
-      if (data.length) {
-        await job.current.writer.write(data)
-        job.transfer.doneBytes += data.length
-        this.emit('transfer', job.transfer)
-      } else {
-        // An empty block ends the current file.
-        await job.current.writer.close()
-        job.current = null
-      }
-    } catch (e) {
-      job.transfer.error = e instanceof Error ? e.message : String(e)
-      this.session.fileAction({ cancel: { id: job.transfer.id } })
-      this.finish(job, 'error')
-    }
+    if (job?.kind === 'download') job.queue = job.queue.then(() => this.writeBlock(job, b)).catch((e) => this.fail(job, e))
   }
 
-  private async completeDownload(job: DownloadJob | UploadJob) {
-    if (job.kind === 'download' && job.current) {
-      try {
-        await job.current.writer.close()
-      } catch {
-        /* already closed */
-      }
-      job.current = null
+  private async writeBlock(job: DownloadJob, b: Msg) {
+    if (job.transfer.state !== 'running') return
+    const num: number = b.file_num ?? 0
+    if (job.current && job.current.num !== num) await this.closeCurrent(job)
+    if (!job.current) {
+      const entry = job.files[num]
+      if (!entry || num < job.nextNum) throw new Error('The remote side sent data for an unexpected file')
+      const path = job.singleName !== null ? [job.singleName] : safeParts(entry.name)
+      job.current = { num, writer: await job.sink.open(path) }
     }
-    this.finish(job, 'done')
+    let data: Uint8Array = b.data ?? new Uint8Array()
+    if (!data.length) {
+      // An empty block ends the current file.
+      await this.closeCurrent(job)
+      return
+    }
+    if (b.compressed) data = decompress(data, MAX_BLOCK_OUTPUT)
+    await job.current.writer.write(data)
+    // Cancelled while writing: finish() has queued the clean-up.
+    if (job.transfer.state !== 'running') return
+    job.transfer.doneBytes += data.length
+    this.emit('transfer', job.transfer)
+  }
+
+  private async closeCurrent(job: DownloadJob) {
+    const c = job.current
+    if (!c) return
+    await c.writer.close()
+    job.nextNum = c.num + 1
+    job.current = null
+  }
+
+  private async completeDownload(job: DownloadJob) {
+    if (job.transfer.state !== 'running') return
+    try {
+      await this.closeCurrent(job)
+      this.finish(job, 'done')
+    } catch (e) {
+      this.fail(job, e)
+    }
   }
 
   private sendDigest(id: number) {
@@ -362,14 +440,18 @@ export class FileBrowser extends Emitter<Events> {
       const job = this.jobs.get(id)
       if (!job || job.kind !== 'upload') return
       if (fa.send_confirm.union === 'skip' && fa.send_confirm.skip) {
-        job.transfer.doneBytes += job.files[fileNum].file.size
-        job.next = fileNum + 1
-        this.emit('transfer', job.transfer)
-        this.sendDigest(id)
+        this.skipUpload(job, fileNum)
       } else {
         void this.sendFile(job, fileNum)
       }
     })
+  }
+
+  private skipUpload(job: UploadJob, fileNum: number) {
+    job.transfer.doneBytes += job.files[fileNum].file.size
+    job.next = fileNum + 1
+    this.emit('transfer', job.transfer)
+    this.sendDigest(job.transfer.id)
   }
 
   private async sendFile(job: UploadJob, fileNum: number) {
@@ -389,13 +471,19 @@ export class FileBrowser extends Emitter<Events> {
         await new Promise((r) => setTimeout(r, 0))
       }
     } catch (e) {
-      job.transfer.error = e instanceof Error ? e.message : String(e)
-      this.session.fileAction({ cancel: { id } })
-      this.finish(job, 'error')
+      this.fail(job, e)
       return
     }
     job.next = fileNum + 1
     this.sendDigest(id)
+  }
+
+  /** Stop a transfer because of an error on this side. */
+  private fail(job: DownloadJob | UploadJob, e: unknown) {
+    if (job.transfer.state !== 'running') return
+    job.transfer.error = e instanceof Error ? e.message : String(e)
+    this.session.fileAction({ cancel: { id: job.transfer.id } })
+    this.finish(job, 'error')
   }
 
   private finish(job: DownloadJob | UploadJob, state: Transfer['state']) {
@@ -403,6 +491,13 @@ export class FileBrowser extends Emitter<Events> {
     job.transfer.state = state
     if (state === 'done') job.transfer.doneBytes = job.transfer.totalBytes || job.transfer.doneBytes
     this.jobs.delete(job.transfer.id)
+    if (job.kind === 'download' && state !== 'done') {
+      // Do not leave a half-written file behind.
+      job.queue = job.queue.then(async () => {
+        await job.current?.writer.abort().catch(() => undefined)
+        job.current = null
+      })
+    }
     this.emit('transfer', job.transfer)
     if (job.kind === 'upload' && state === 'done') this.readDir(this.cwd)
   }

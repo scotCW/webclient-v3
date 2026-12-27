@@ -19,7 +19,7 @@ import type { DisplayInfo } from '../core/session'
 import { Prefs, loadPrefs } from '../store/prefs'
 import { Dialog } from './components/Dialog'
 import { SessionTab, useApp } from './state'
-import { SessionOverlay, useSession } from './useSession'
+import { InsecureBanner, SessionOverlay, useSession } from './useSession'
 
 interface Toast {
   id: number
@@ -29,7 +29,7 @@ interface Toast {
 export function RemoteView(props: { tab: SessionTab; active: boolean }) {
   const app = useApp()
   const [attempt, setAttempt] = useState(0)
-  const { session, phase, status, closedReason, peer, loginUi } = useSession(props.tab, attempt)
+  const { session, phase, status, closedReason, peer, loginUi, insecure } = useSession(props.tab, attempt)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const screenRef = useRef<HTMLDivElement>(null)
   const viewRef = useRef<HTMLDivElement>(null)
@@ -516,6 +516,7 @@ export function RemoteView(props: { tab: SessionTab; active: boolean }) {
           </div>
         ))}
       </div>
+      {insecure && <InsecureBanner />}
       {props.active && loginUi}
       {pasteBox && (
         <Dialog title="Send text to the remote clipboard" onClose={() => setPasteBox(false)}>

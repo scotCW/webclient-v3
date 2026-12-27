@@ -4,12 +4,12 @@ import '@xterm/xterm/css/xterm.css'
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { RemoteTerminal } from '../core/terminal'
 import { SessionTab, useApp } from './state'
-import { SessionOverlay, useSession } from './useSession'
+import { InsecureBanner, SessionOverlay, useSession } from './useSession'
 
 export function TerminalView(props: { tab: SessionTab; active: boolean }) {
   const app = useApp()
   const [attempt, setAttempt] = useState(0)
-  const { session, phase, status, closedReason, loginUi } = useSession(props.tab, attempt)
+  const { session, phase, status, closedReason, loginUi, insecure } = useSession(props.tab, attempt)
   const host = useRef<HTMLDivElement>(null)
   const fit = useRef<FitAddon | null>(null)
   const [error, setError] = useState('')
@@ -58,6 +58,7 @@ export function TerminalView(props: { tab: SessionTab; active: boolean }) {
       {error && <div class="error-text" style={{ padding: 8, background: 'var(--panel)' }}>{error}</div>}
       <div ref={host} class="term" />
       <SessionOverlay phase={phase} status={status} closedReason={closedReason} onReconnect={() => setAttempt((a) => a + 1)} onClose={() => app.close(props.tab.key)} />
+      {insecure && <InsecureBanner />}
       {props.active && loginUi}
     </div>
   )

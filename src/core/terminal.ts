@@ -1,8 +1,11 @@
 // Remote shell over a terminal session.
-import { decompress } from 'fzstd'
+import { decompress } from './decompress'
 import type { Msg } from './proto'
 import type { Session } from './session'
 import { Emitter, utf8 } from './util'
+
+/** largest single chunk of terminal output accepted after decompression */
+const MAX_OUTPUT = 16 << 20
 
 type Events = {
   opened: [ok: boolean, message: string]
@@ -53,7 +56,7 @@ export class RemoteTerminal extends Emitter<Events> {
         let data: Uint8Array = r.data ?? new Uint8Array()
         if (r.compressed && data.length) {
           try {
-            data = decompress(data)
+            data = decompress(data, MAX_OUTPUT)
           } catch {
             return
           }

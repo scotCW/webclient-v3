@@ -26,12 +26,31 @@ type Auth = 'checking' | 'signedOut' | 'signedIn' | 'share'
 interface DeepLink {
   kind: SessionKind
   id: string
+  /** opened by our own admin UI, so no confirmation is needed */
+  trusted: boolean
+}
+
+const KIND_TEXT: Record<SessionKind, string> = { remote: 'Control', file: 'Browse the files of', terminal: 'Open a terminal on' }
+
+/** Any website can link here; only pages on this origin (the admin UI) may connect without asking. */
+function openedByThisSite(): boolean {
+  try {
+    return new URL(document.referrer).origin === location.origin
+  } catch {
+    return false
+  }
 }
 
 function parseHash(): { share?: string; link?: DeepLink } {
-  const hash = decodeURIComponent(location.hash.replace(/^#\/?/, ''))
-  if (!hash) return {}
+  const raw = location.hash.replace(/^#\/?/, '')
+  if (!raw) return {}
   history.replaceState(null, '', location.pathname + location.search)
+  let hash: string
+  try {
+    hash = decodeURIComponent(raw)
+  } catch {
+    return {} // malformed link
+  }
   const [idPart, query = ''] = hash.split('?')
   const params = new URLSearchParams(query)
   const share = params.get('share_token')
@@ -39,7 +58,7 @@ function parseHash(): { share?: string; link?: DeepLink } {
   const id = cleanPeerId(idPart)
   if (!/^[A-Za-z0-9_-]{6,}$/.test(id)) return {}
   const kind: SessionKind = params.has('files') ? 'file' : params.has('terminal') ? 'terminal' : 'remote'
-  return { link: { kind, id } }
+  return { link: { kind, id, trusted: false } }
 }
 
 export function App() {
@@ -50,6 +69,8 @@ export function App() {
   const [dialog, setDialog] = useState<'settings' | null>(null)
   const [revision, setRevision] = useState(0)
   const [notice, setNotice] = useState('')
+  /** a link from elsewhere, waiting for the user to allow it */
+  const [linkPrompt, setLinkPrompt] = useState<DeepLink | null>(null)
   /** a #/<id> link waiting for sign-in */
   const pendingLink = useRef<DeepLink | null>(null)
   const authRef = useRef<Auth>('checking')
@@ -61,7 +82,7 @@ export function App() {
     () => ({
       open(kind: SessionKind, peerId: string, opts) {
         const key = randomId()
-        setTabs((t) => [...t, { key, kind, peerId, title: opts?.title || peerId, preset: opts?.preset, server: opts?.server }])
+        setTabs((t) => [...t, { key, kind, peerId, title: opts?.title || peerId, preset: opts?.preset, server: opts?.server, shared: opts?.shared }])
         setActive(key)
       },
       close(key) {
@@ -82,6 +103,11 @@ export function App() {
     [],
   )
 
+  const openLink = (link: DeepLink) => {
+    if (link.trusted) actions.open(link.kind, link.id)
+    else setLinkPrompt(link)
+  }
+
   /** Finish signing in: scope local storage to the user and load the server settings. */
   const enter = async (user: ApiUser) => {
     setStorageScope(user.name)
@@ -96,7 +122,7 @@ export function App() {
     setRevision((r) => r + 1)
     const link = pendingLink.current
     pendingLink.current = null
-    if (link) actions.open(link.kind, link.id)
+    if (link) openLink(link)
   }
 
   /** Our own token if it is still valid, otherwise the admin UI's (single sign-on). */
@@ -124,7 +150,8 @@ export function App() {
         actions.open('remote', sp.peerId, {
           title: sp.hostname || sp.peerId,
           preset: presetFrom(sp.password),
-          server: sp.idServer ? { idServer: sp.idServer, key: sp.key } : undefined,
+          server: sp.idServer ? { idServer: sp.idServer, key: sp.key, relayServer: sp.relayServer } : undefined,
+          shared: true,
         }),
       )
       .catch((e) => setNotice(e instanceof ApiError ? e.message : 'Could not open the share link'))
@@ -137,7 +164,7 @@ export function App() {
       if (authRef.current !== 'signedIn') setAuth('share')
       openShare(share)
     } else if (link) {
-      if (authRef.current === 'signedIn') actions.open(link.kind, link.id)
+      if (authRef.current === 'signedIn') openLink(link)
       else pendingLink.current = link
     }
   }
@@ -145,7 +172,7 @@ export function App() {
   // Start-up: open a share link if there is one, otherwise require a valid sign-in.
   useEffect(() => {
     const { share, link } = parseHash()
-    pendingLink.current = link ?? null
+    pendingLink.current = link ? { ...link, trusted: openedByThisSite() } : null
     if (share) {
       setAuth('share')
       openShare(share)
@@ -164,6 +191,7 @@ export function App() {
     window.addEventListener('storage', onStorage)
     const offSignedOut = onSignedOut(() => {
       setTabs([])
+      setLinkPrompt(null)
       setActive('home')
       setManagedServer(null)
       setStorageScope('')
@@ -274,6 +302,28 @@ export function App() {
             setRevision((r) => r + 1)
           }}
         />
+      )}
+      {linkPrompt && (
+        <Dialog title="Connect to this device?" onClose={() => setLinkPrompt(null)}>
+          <p style={{ marginTop: 0 }}>
+            A link wants to open a session: {KIND_TEXT[linkPrompt.kind]} <strong>{linkPrompt.id}</strong>.
+          </p>
+          <p class="muted">Only continue if you recognise this device.</p>
+          <div class="buttons">
+            <button class="btn" onClick={() => setLinkPrompt(null)}>
+              Cancel
+            </button>
+            <button
+              class="btn primary"
+              onClick={() => {
+                setLinkPrompt(null)
+                actions.open(linkPrompt.kind, linkPrompt.id)
+              }}
+            >
+              Connect
+            </button>
+          </div>
+        </Dialog>
       )}
       {notice && (
         <Dialog title="Notice" onClose={() => setNotice('')}>

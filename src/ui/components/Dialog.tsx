@@ -63,6 +63,29 @@ export function PasswordDialog(props: {
   )
 }
 
+/** Shown when a server key is configured but the session cannot be encrypted. */
+export function InsecureDialog(props: { peerId: string; onContinue: () => void; onCancel: () => void }) {
+  return (
+    <Dialog title="Connection is not encrypted" onClose={props.onCancel}>
+      <p style={{ marginTop: 0 }}>
+        The identity of <strong>{props.peerId}</strong> could not be verified, so this session cannot be end-to-end encrypted.
+      </p>
+      <p class="muted">
+        If you continue, the relay or anyone controlling it could read or change what you send, including files and keystrokes. This can also
+        be a sign that someone is interfering with the connection.
+      </p>
+      <div class="buttons">
+        <button type="button" class="btn danger" onClick={props.onContinue}>
+          Continue unencrypted
+        </button>
+        <button type="button" class="btn primary" onClick={props.onCancel} autoFocus>
+          Cancel
+        </button>
+      </div>
+    </Dialog>
+  )
+}
+
 export function CodeDialog(props: { wrong: boolean; onSubmit: (code: string) => void; onCancel: () => void }) {
   return (
     <Dialog title="Two-factor authentication" onClose={props.onCancel}>

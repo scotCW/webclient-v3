@@ -1,12 +1,13 @@
+import { ShieldAlert } from 'lucide-preact'
 import { useEffect, useState } from 'preact/hooks'
 import { accessToken } from '../api/client'
 import { loadServerConfig } from '../core/config'
 import { PeerSummary, Session } from '../core/session'
 import { loadPrefs, rememberPeer } from '../store/prefs'
-import { CodeDialog, PasswordDialog } from './components/Dialog'
+import { CodeDialog, InsecureDialog, PasswordDialog } from './components/Dialog'
 import { SessionTab, useApp } from './state'
 
-export type Phase = 'connecting' | 'password' | 'twoFactor' | 'ready' | 'closed'
+export type Phase = 'connecting' | 'insecure' | 'password' | 'twoFactor' | 'ready' | 'closed'
 
 /**
  * Create a session for a tab and track its login state. `attempt` changes
@@ -23,8 +24,8 @@ export function useSession(tab: SessionTab, attempt: number) {
 
   useEffect(() => {
     const server = loadServerConfig()
-    if (tab.server) Object.assign(server, { idServer: tab.server.idServer, key: tab.server.key || server.key, relayServer: '' })
-    const s = new Session(tab.peerId, tab.kind, server, accessToken(), loadPrefs(), tab.preset ?? null)
+    if (tab.server) Object.assign(server, { idServer: tab.server.idServer, key: tab.server.key || server.key, relayServer: tab.server.relayServer })
+    const s = new Session(tab.peerId, tab.kind, server, tab.shared ? '' : accessToken(), loadPrefs(), tab.preset ?? null)
     setSession(s)
     if (import.meta.env.DEV) (window as unknown as { __session: Session }).__session = s
     setPhase('connecting')
@@ -33,6 +34,7 @@ export function useSession(tab: SessionTab, attempt: number) {
     setPeer(null)
     const offs = [
       s.on('status', setStatus),
+      s.on('insecure', () => setPhase('insecure')),
       s.on('password', (w) => {
         setWrong(w)
         setPhase('password')
@@ -62,7 +64,16 @@ export function useSession(tab: SessionTab, attempt: number) {
   }, [tab.key, attempt])
 
   const loginUi =
-    session && phase === 'password' ? (
+    session && phase === 'insecure' ? (
+      <InsecureDialog
+        peerId={tab.peerId}
+        onContinue={() => {
+          setPhase('connecting')
+          session.answerInsecure(true)
+        }}
+        onCancel={() => app.close(tab.key)}
+      />
+    ) : session && phase === 'password' ? (
       <PasswordDialog
         peerId={tab.peerId}
         wrong={wrong}
@@ -85,7 +96,18 @@ export function useSession(tab: SessionTab, attempt: number) {
       />
     ) : null
 
-  return { session, phase, status, closedReason, peer, loginUi }
+  const insecure = !!session && !session.secure && (phase === 'ready' || phase === 'password' || phase === 'twoFactor')
+
+  return { session, phase, status, closedReason, peer, loginUi, insecure }
+}
+
+/** Stays on screen for as long as an unencrypted session is open. */
+export function InsecureBanner() {
+  return (
+    <div class="insecure-banner" role="alert">
+      <ShieldAlert size={14} /> Not end-to-end encrypted: the relay can read and change this session
+    </div>
+  )
 }
 
 export function SessionOverlay(props: { phase: Phase; status: string; closedReason: string; onReconnect: () => void; onClose: () => void; dark?: boolean }) {
