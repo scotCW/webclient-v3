@@ -8,14 +8,16 @@ import sessionSchema from '../src/proto/session.proto?raw'
 import { connectToPeer } from '../src/core/connect'
 import { chooseRelay } from '../src/core/config'
 import { decompress } from '../src/core/decompress'
+import { sessionKeys } from '../src/core/kx'
 import { FileBrowser, Transfer, safeParts } from '../src/core/files'
 import { decodeMessage, decodeRendezvous, encodeMessage, encodeRendezvous } from '../src/core/proto'
+import { nonceFor } from '../src/core/transport'
 import { Emitter, toBase64 } from '../src/core/util'
 
 const root = new protobuf.Root()
 protobuf.parse(sessionSchema, root, { keepCase: true })
 const IdPk = root.lookupType('wire.IdPk')
-const idpk = (id: string, pk: Uint8Array) => IdPk.encode(IdPk.fromObject({ id, pk })).finish()
+const idpk = (id: string, pk: Uint8Array, kx_version = 0) => IdPk.encode(IdPk.fromObject({ id, pk, kx_version })).finish()
 
 type Handler = (sock: FakeWs, data: Uint8Array) => void
 let route: (url: string) => Handler = () => () => undefined
@@ -154,22 +156,66 @@ describe('encryption', () => {
     expect([asked, link.secure]).toEqual([1, false])
   })
 
-  it('still sets up an encrypted session with an honest peer', async () => {
+  /** A controlled peer advertising `advertised` that runs `run`, or what the client picked. */
+  const handshake = async (advertised: number, run?: number) => {
     const box = nacl.box.keyPair()
-    let peerKey: Uint8Array | null = null
-    let n = 0
+    const seen: any = { fromClient: [] }
+    let sock: any
+    let keys: any
     route = (url) =>
       url.includes('/ws/relay')
         ? (s, d) => {
-            if (n++ === 0) return s.reply(encodeMessage({ signed_id: { id: nacl.sign(idpk('123456789', box.publicKey), peerSign.secretKey) } }))
+            if (!sock) {
+              sock = s
+              return s.reply(encodeMessage({ signed_id: { id: nacl.sign(idpk('123456789', box.publicKey, advertised), peerSign.secretKey) } }))
+            }
+            if (keys) return seen.fromClient.push({ raw: d, open: nacl.secretbox.open(d, nonceFor(1), keys.send) })
             const pk = decodeMessage(d).public_key
-            peerKey = nacl.box.open(pk.symmetric_value, new Uint8Array(24), pk.asymmetric_value, box.secretKey)
+            seen.picked = pk.kx_version ?? 0
+            const shared = nacl.box.open(pk.symmetric_value, new Uint8Array(24), pk.asymmetric_value, box.secretKey)
+            // Named from the client's side: the peer opens with `send` and seals with `recv`.
+            keys = sessionKeys(shared, { initiatorPk: pk.asymmetric_value, responderPk: box.publicKey, advertised, picked: run ?? seen.picked })
           }
         : (s) => s.reply(relayReply('hbbs.example'))
     const link = await connect()
+    const hello = new TextEncoder().encode('hello')
+    link.transport.send(hello)
     await tick(5)
-    expect(link.secure).toBe(true)
-    expect(peerKey).toHaveLength(32)
+    const sealed = nacl.secretbox(hello, nonceFor(1), keys.recv)
+    const got = link.transport.recv(50).then((b) => new TextDecoder().decode(b), (e) => e.message)
+    sock.reply(sealed)
+    const [first] = seen.fromClient
+    return { link, picked: seen.picked, opened: first.open && new TextDecoder().decode(first.open), got: await got, sameBytes: toBase64(first.raw) === toBase64(sealed) }
+  }
+
+  it('uses a separate key per direction with peers that support it', async () => {
+    const r = await handshake(1)
+    expect(r).toMatchObject({ link: { secure: true }, picked: 1, opened: 'hello', got: 'hello', sameBytes: false })
+  })
+
+  it('uses the original scheme with older peers', async () => {
+    const r = await handshake(0)
+    expect(r).toMatchObject({ link: { secure: true }, picked: 0, opened: 'hello', got: 'hello', sameBytes: true })
+  })
+
+  it('picks the newest version it knows from a newer peer', async () => {
+    expect(await handshake(7)).toMatchObject({ picked: 1, opened: 'hello', got: 'hello' })
+  })
+
+  it('decrypts nothing when the picked version was lowered on the way', async () => {
+    expect(await handshake(1, 0)).toMatchObject({ picked: 1, opened: null, got: 'Decryption failed' })
+  })
+
+  it('derives the keys RustDesk peers derive', () => {
+    // Fixed values published in hbb_common's own wire tests.
+    const fill = (b: number) => new Uint8Array(32).fill(b)
+    const hex = (b: Uint8Array) => Buffer.from(b).toString('hex')
+    const derive = (advertised: number) => {
+      const k = sessionKeys(fill(0x11), { initiatorPk: fill(0x22), responderPk: fill(0x33), advertised, picked: 1 })
+      return [hex(k.send), hex(k.recv)]
+    }
+    expect(derive(1)).toEqual(['c189ec6e1935c0751cfc85a0f075405cae507d7925bb19687caf56cbb54e0ecf', '8a62648e9195cb10ea900c0a24d2a166c1e982347a2dc6833c3e756bf5715d36'])
+    expect(derive(3)).toEqual(['25b0778ae600f9731c7fa457d1cc5d40071b0aa3d34c90b53e1d5344b0e7123a', '5bbde0ac6a708d4cd1ff807125d79cb6030bde62f7a66b6cc1a79e31bd657756'])
   })
 })
 

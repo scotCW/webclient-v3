@@ -36,7 +36,7 @@ export const encodeRendezvous = (value: Msg) => encode(RendezvousType, value)
 export const decodeRendezvous = (bytes: Uint8Array) => decode(RendezvousType, bytes)
 export const encodeMessage = (value: Msg) => encode(MessageType, value)
 export const decodeMessage = (bytes: Uint8Array) => decode(MessageType, bytes)
-export const decodeIdPk = (bytes: Uint8Array) => decode(IdPkType, bytes) as { id?: string; pk?: Uint8Array }
+export const decodeIdPk = (bytes: Uint8Array) => decode(IdPkType, bytes) as { id?: string; pk?: Uint8Array; kx_version?: number }
 
 export const ConnType = { DEFAULT: 0, FILE_TRANSFER: 1, PORT_FORWARD: 2, RDP: 3, VIEW_CAMERA: 4, TERMINAL: 5 } as const
 export const NatType = { UNKNOWN: 0, ASYMMETRIC: 1, SYMMETRIC: 2 } as const

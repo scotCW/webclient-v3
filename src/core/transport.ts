@@ -1,6 +1,7 @@
 // A WebSocket carrying one protobuf message per binary frame, with optional
 // secretbox encryption once the session key has been agreed.
 import nacl from 'tweetnacl'
+import type { SessionKeys } from './kx'
 
 export class TransportClosed extends Error {
   constructor(reason = 'Connection closed') {
@@ -13,7 +14,7 @@ export class Transport {
   private queue: Uint8Array[] = []
   private waiters: { resolve: (b: Uint8Array) => void; reject: (e: Error) => void }[] = []
   private closedError: Error | null = null
-  private key: Uint8Array | null = null
+  private keys: SessionKeys | null = null
   private sendSeq = 0
   private recvSeq = 0
   /** Called for every message when set, instead of queueing (used once a session is running). */
@@ -52,23 +53,23 @@ export class Transport {
     })
   }
 
-  /** Switch to encrypted mode with the agreed symmetric key. */
-  setKey(key: Uint8Array) {
-    this.key = key
+  /** Switch to encrypted mode with the agreed keys. */
+  setKeys(keys: SessionKeys) {
+    this.keys = keys
     this.sendSeq = 0
     this.recvSeq = 0
   }
 
   get encrypted() {
-    return this.key !== null
+    return this.keys !== null
   }
 
   send(bytes: Uint8Array) {
     if (this.closedError) throw this.closedError
     let out = bytes
-    if (this.key) {
+    if (this.keys) {
       this.sendSeq += 1
-      out = nacl.secretbox(bytes, nonceFor(this.sendSeq), this.key)
+      out = nacl.secretbox(bytes, nonceFor(this.sendSeq), this.keys.send)
     }
     // Our buffers are never SharedArrayBuffers; TypeScript 7 needs that said explicitly.
     this.ws.send(out as Uint8Array<ArrayBuffer>)
@@ -107,9 +108,9 @@ export class Transport {
   private handleIncoming(raw: Uint8Array) {
     let bytes = raw
     // The peers never encrypt messages of one byte or less.
-    if (this.key && raw.length > 1) {
+    if (this.keys && raw.length > 1) {
       this.recvSeq += 1
-      const opened = nacl.secretbox.open(raw, nonceFor(this.recvSeq), this.key)
+      const opened = nacl.secretbox.open(raw, nonceFor(this.recvSeq), this.keys.recv)
       if (!opened) {
         this.fail(new Error('Decryption failed'))
         this.ws.close()

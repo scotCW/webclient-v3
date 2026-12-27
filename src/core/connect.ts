@@ -12,6 +12,7 @@ import {
   encodeMessage,
   encodeRendezvous,
 } from './proto'
+import { pickVersion, sessionKeys } from './kx'
 import { Transport } from './transport'
 import { fromBase64 } from './util'
 
@@ -113,7 +114,8 @@ async function waitForRelay(t: Transport) {
 /**
  * The relay response carries the peer's identity key signed by the server.
  * The peer then sends its session key signed with that identity key; we reply
- * with a fresh symmetric key sealed to it, and both sides switch to secretbox.
+ * with a fresh symmetric key sealed to it, and both sides switch to secretbox,
+ * with a key per direction when the peer speaks that (see kx.ts).
  * Without a server key nothing can be verified and the session stays plain.
  * `beforePlain` runs before every fallback to plaintext and throws to refuse it:
  * a relay or ID server can cause the fallback on purpose.
@@ -155,7 +157,11 @@ async function secureSession(t: Transport, peerId: string, serverKey: string, si
   const ours = nacl.box.keyPair()
   const sessionKey = nacl.randomBytes(nacl.secretbox.keyLength)
   const sealed = nacl.box(sessionKey, new Uint8Array(nacl.box.nonceLength), idpk.pk, ours.secretKey)
-  t.send(encodeMessage({ public_key: { asymmetric_value: ours.publicKey, symmetric_value: sealed } }))
-  t.setKey(sessionKey)
+  // The peer's version is covered by its signature, so the relay cannot lower it.
+  const advertised = idpk.kx_version ?? 0
+  const picked = pickVersion(advertised)
+  const keys = sessionKeys(sessionKey, { initiatorPk: ours.publicKey, responderPk: idpk.pk, advertised, picked })
+  t.send(encodeMessage({ public_key: { asymmetric_value: ours.publicKey, symmetric_value: sealed, kx_version: picked } }))
+  t.setKeys(keys)
   return true
 }
