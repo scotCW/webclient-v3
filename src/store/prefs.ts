@@ -18,6 +18,8 @@ export interface Prefs {
   viewOnly: boolean
   lockAfterSessionEnd: boolean
   theme: 'system' | 'light' | 'dark'
+  /** chosen for one session from its toolbar; not a saved setting */
+  customFps?: number
 }
 
 export interface PeerRecord {

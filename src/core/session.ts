@@ -54,6 +54,8 @@ type Events = {
   msgbox: [type: string, title: string, text: string]
   permission: [name: string, enabled: boolean]
   notice: [string]
+  /** privacy mode as last confirmed by the peer, and whether a change is waiting for its answer */
+  privacy: [on: boolean, pending: boolean]
   file: [Msg]
   fileAction: [Msg]
   terminal: [Msg]
@@ -84,6 +86,32 @@ const PREFER: Record<string, number> = {
 /** largest clipboard text accepted after decompression */
 const MAX_CLIPBOARD = 32 << 20
 
+/** what the peer reports about privacy mode: the resulting state (null: unchanged) and a text */
+const PRIVACY_REPLY: Record<number, [on: boolean | null, text: string]> = {
+  2: [false, 'Someone else turned on privacy mode'],
+  3: [false, 'Privacy mode is not supported on the remote device'],
+  4: [true, 'Privacy mode is on'],
+  5: [false, 'The remote device denied privacy mode'],
+  6: [false, 'Privacy mode could not be turned on'],
+  7: [false, 'Privacy mode could not be turned on'],
+  8: [false, 'Privacy mode is off'],
+  9: [false, 'The remote side turned privacy mode off'],
+  // Peers also answer a failed attempt to turn it on this way.
+  10: [null, 'Privacy mode could not be changed'],
+  11: [false, 'Privacy mode was turned off'],
+}
+/** turning privacy mode on takes peers several seconds */
+const PRIVACY_TIMEOUT = 20000
+
+/** toolbar options that a reconnect has to restore */
+const OPTION_PREF = {
+  show_remote_cursor: 'showRemoteCursor',
+  disable_audio: 'disableAudio',
+  disable_clipboard: 'disableClipboard',
+  disable_keyboard: 'viewOnly',
+  lock_after_session_end: 'lockAfterSessionEnd',
+} as const
+
 const yesNo = (on: boolean) => (on ? BoolOption.Yes : BoolOption.No)
 
 export class Session extends Emitter<Events> {
@@ -98,6 +126,8 @@ export class Session extends Emitter<Events> {
   private streams = new Map<number, VideoStream>()
   private cursors = new Map<number, string>()
   private audio = new AudioPlayer()
+  private privacyOn = false
+  private privacyTimer: ReturnType<typeof setTimeout> | undefined
   peer: PeerSummary | null = null
   currentDisplay = 0
   secure = false
@@ -108,6 +138,7 @@ export class Session extends Emitter<Events> {
     readonly kind: SessionKind,
     private server: ServerConfig,
     private token: string,
+    /** updated as the user changes options, so the caller can reconnect with the same ones */
     private prefs: Prefs,
     /** password from a share link or the address book: a base64 salted hash, or plain text */
     private preset: { hash?: string; plain?: string } | null = null,
@@ -239,6 +270,7 @@ export class Session extends Emitter<Events> {
       disable_clipboard: yesNo(this.prefs.disableClipboard),
       disable_keyboard: yesNo(this.prefs.viewOnly),
       lock_after_session_end: yesNo(this.prefs.lockAfterSessionEnd),
+      ...(this.prefs.customFps ? { custom_fps: this.prefs.customFps } : {}),
       supported_decoding: {
         ability_vp9: ability('vp9'),
         ability_vp8: ability('vp8'),
@@ -368,7 +400,8 @@ export class Session extends Emitter<Events> {
         break
       case 'back_notification': {
         const bn = misc.back_notification
-        this.emit('notice', bn.details || (bn.union === 'privacy_mode_state' ? 'Privacy mode changed' : 'Input blocking changed'))
+        if (bn.union === 'privacy_mode_state') this.onPrivacyReply(bn.privacy_mode_state, bn.details)
+        else this.emit('notice', bn.details || 'Input blocking changed')
         break
       }
       case 'uac':
@@ -378,6 +411,14 @@ export class Session extends Emitter<Events> {
         if (misc.elevation_response) this.emit('msgbox', 'error', 'Elevation failed', misc.elevation_response)
         break
     }
+  }
+
+  private onPrivacyReply(state: number, details?: string) {
+    const [on, text] = PRIVACY_REPLY[state] ?? [null, 'Privacy mode: unknown answer from the remote device']
+    clearTimeout(this.privacyTimer)
+    if (on !== null) this.privacyOn = on
+    this.emit('privacy', this.privacyOn, false)
+    this.emit('notice', details ? `${text}: ${details}` : text)
   }
 
   private stream(display: number): VideoStream {
@@ -405,6 +446,11 @@ export class Session extends Emitter<Events> {
     } catch {
       /* closed underneath us */
     }
+  }
+
+  /** bytes still waiting in the socket */
+  get sendBacklog() {
+    return this.transport?.backlog ?? 0
   }
 
   private misc(misc: Msg) {
@@ -448,6 +494,7 @@ export class Session extends Emitter<Events> {
   }
 
   setCustomFps(fps: number) {
+    this.prefs.customFps = fps
     this.misc({ option: { custom_fps: fps } })
   }
 
@@ -457,7 +504,8 @@ export class Session extends Emitter<Events> {
     this.misc({ option: { supported_decoding: opt.supported_decoding } })
   }
 
-  setOption(name: 'show_remote_cursor' | 'disable_audio' | 'disable_clipboard' | 'disable_keyboard' | 'lock_after_session_end' | 'privacy_mode' | 'block_input', on: boolean) {
+  setOption(name: 'show_remote_cursor' | 'disable_audio' | 'disable_clipboard' | 'disable_keyboard' | 'lock_after_session_end', on: boolean) {
+    this.prefs[OPTION_PREF[name]] = on
     if (name === 'disable_audio') this.audio.muted = on
     this.misc({ option: { [name]: yesNo(on) } })
   }
@@ -482,7 +530,14 @@ export class Session extends Emitter<Events> {
     this.misc({ elevation_request: { direct: true } })
   }
 
+  /** Ask the peer to change privacy mode; the `privacy` event tells what came of it. */
   togglePrivacyMode(on: boolean) {
+    clearTimeout(this.privacyTimer)
+    this.privacyTimer = setTimeout(() => {
+      this.emit('privacy', this.privacyOn, false)
+      this.emit('notice', 'The remote device did not answer the privacy mode request')
+    }, PRIVACY_TIMEOUT)
+    this.emit('privacy', this.privacyOn, true)
     this.misc({ toggle_privacy_mode: { impl_key: '', on } })
   }
 
@@ -518,6 +573,7 @@ export class Session extends Emitter<Events> {
     if (this.closed) return
     this.closed = true
     this.answerInsecure(false)
+    clearTimeout(this.privacyTimer)
     for (const s of this.streams.values()) s.close()
     this.streams.clear()
     this.audio.close()

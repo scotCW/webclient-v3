@@ -69,6 +69,7 @@ export function App() {
   const [dialog, setDialog] = useState<'settings' | null>(null)
   const [revision, setRevision] = useState(0)
   const [notice, setNotice] = useState('')
+  const [share, setShare] = useState<'idle' | 'loading' | 'failed'>('idle')
   /** a link from elsewhere, waiting for the user to allow it */
   const [linkPrompt, setLinkPrompt] = useState<DeepLink | null>(null)
   /** a #/<id> link waiting for sign-in */
@@ -145,16 +146,21 @@ export function App() {
   }
 
   const openShare = (token: string) => {
+    setShare('loading')
     void resolveShareToken(token)
-      .then((sp) =>
+      .then((sp) => {
+        setShare('idle')
         actions.open('remote', sp.peerId, {
           title: sp.hostname || sp.peerId,
           preset: presetFrom(sp.password),
           server: sp.idServer ? { idServer: sp.idServer, key: sp.key, relayServer: sp.relayServer } : undefined,
           shared: true,
-        }),
-      )
-      .catch((e) => setNotice(e instanceof ApiError ? e.message : 'Could not open the share link'))
+        })
+      })
+      .catch((e) => {
+        setShare('failed')
+        setNotice(e instanceof ApiError ? e.message : 'Could not open the share link')
+      })
   }
 
   const handleHash = () => {
@@ -273,11 +279,16 @@ export function App() {
               <Home revision={revision} />
             </div>
           )}
-          {shareOnly && tabs.length === 0 && (
+          {shareOnly && tabs.length === 0 && share === 'loading' && (
+            <div class="view active signin-page" role="status" aria-label="Opening the shared session">
+              <div class="spinner" style={{ borderColor: 'var(--border)', borderTopColor: 'var(--accent)' }} />
+            </div>
+          )}
+          {shareOnly && tabs.length === 0 && share !== 'loading' && (
             <div class="view active signin-page">
               <div class="card signin-card" style={{ textAlign: 'center' }}>
-                <h2>Shared session ended</h2>
-                <p class="muted">Open the share link again to reconnect, or sign in for the full web client.</p>
+                <h2>{share === 'failed' ? 'Could not open the share link' : 'Shared session ended'}</h2>
+                <p class="muted">Open the share link again to {share === 'failed' ? 'retry' : 'reconnect'}, or sign in for the full web client.</p>
                 <button class="btn primary" onClick={() => setAuth('signedOut')}>
                   <LogIn size={16} /> Sign in
                 </button>

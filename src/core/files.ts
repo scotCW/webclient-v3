@@ -33,6 +33,10 @@ type Events = {
 const BLOCK = 128 * 1024
 /** largest file block accepted after decompression (peers send 128 KiB) */
 const MAX_BLOCK_OUTPUT = 16 << 20
+/** uploads pause while the socket still has this much to send */
+const MAX_SOCKET_BACKLOG = 4 << 20
+/** a download stops when this much received data is still waiting to be written */
+const MAX_WRITE_BACKLOG = 512 << 20
 
 /**
  * Split a file name sent by the peer into path parts, refusing anything that
@@ -77,12 +81,18 @@ function directorySink(root: FileSystemDirectoryHandle): Sink {
     async open(parts) {
       let dir = root
       for (const p of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(p, { create: true })
-      const handle = await dir.getFileHandle(parts[parts.length - 1], { create: true })
+      const name = parts[parts.length - 1]
+      const existed = await hasEntry(dir, name)
+      const handle = await dir.getFileHandle(name, { create: true })
       const writable = await handle.createWritable()
       return {
         write: (data) => writable.write(data as BufferSource),
         close: () => writable.close(),
-        abort: () => writable.abort(),
+        abort: async () => {
+          await writable.abort()
+          // Opening created an empty file; do not leave that behind either.
+          if (!existed) await dir.removeEntry(name)
+        },
       }
     },
   }
@@ -127,7 +137,11 @@ interface DownloadJob {
   transfer: Transfer
   files: RemoteEntry[]
   sink: Sink
-  current: { num: number; writer: Writer } | null
+  current: { num: number; writer: Writer; received: number } | null
+  /** sizes the peer announced right before sending each file; newer than the listing */
+  sizes: Map<number, number>
+  /** bytes received but not written yet */
+  backlog: number
   /** file numbers below this are finished and may not be written again */
   nextNum: number
   /** name for a single-file download; null for a folder, whose listing has the names */
@@ -146,24 +160,38 @@ interface UploadJob {
 }
 
 export class FileBrowser extends Emitter<Events> {
-  private nextId = 1
   private jobs = new Map<number, DownloadJob | UploadJob>()
   cwd = ''
   separator = '/'
   showHidden = false
-  private unsubscribe: () => void
+  private unsubscribe: (() => void)[]
+  /** rejects create/remove/rename calls still waiting for a reply */
+  private waiting = new Set<(e: Error) => void>()
 
   constructor(
     private session: Session,
     /** asks the user a yes/no question */
     private ask: (question: string) => boolean = (q) => confirm(q),
+    /** first job id; continue from an earlier browser's `lastId` to keep ids unique */
+    private nextId = 1,
   ) {
     super()
-    this.unsubscribe = session.on('file', (fr) => this.onResponse(fr))
+    this.unsubscribe = [session.on('file', (fr) => this.onResponse(fr)), session.on('closed', () => this.disconnected())]
+  }
+
+  get lastId() {
+    return this.nextId - 1
   }
 
   dispose() {
-    this.unsubscribe()
+    this.unsubscribe.forEach((off) => off())
+    this.disconnected()
+  }
+
+  /** Nothing more will arrive: end every transfer and drop partial files. */
+  private disconnected() {
+    for (const job of [...this.jobs.values()]) this.fail(job, new Error('Disconnected before the transfer finished'))
+    for (const reject of [...this.waiting]) reject(new Error('Disconnected'))
   }
 
   setPlatform(platform: string) {
@@ -194,13 +222,18 @@ export class FileBrowser extends Emitter<Events> {
       const id = this.nextId++
       const key = Object.keys(action)[0]
       action[key].id = id
+      const settle = (e?: Error) => {
+        off()
+        this.waiting.delete(settle)
+        if (e) reject(e)
+        else resolve()
+      }
       const off = this.session.on('file', (fr) => {
         const r = fr[fr.union]
         if (r?.id !== id) return
-        off()
-        if (fr.union === 'error') reject(new Error(r.error || 'Failed'))
-        else resolve()
+        settle(fr.union === 'error' ? new Error(r.error || 'Failed') : undefined)
       })
+      this.waiting.add(settle)
       this.session.fileAction(action)
     })
   }
@@ -241,7 +274,7 @@ export class FileBrowser extends Emitter<Events> {
     }
     const id = this.nextId++
     const transfer: Transfer = { id, direction: 'download', label: name, totalBytes: 0, doneBytes: 0, fileCount: 0, state: 'running' }
-    this.jobs.set(id, { kind: 'download', transfer, files: [], sink, current: null, nextNum: 0, singleName: isDir ? null : name, queue: Promise.resolve() })
+    this.jobs.set(id, { kind: 'download', transfer, files: [], sink, current: null, sizes: new Map(), backlog: 0, nextNum: 0, singleName: isDir ? null : name, queue: Promise.resolve() })
     this.emit('transfer', transfer)
     this.session.fileAction({ send: { id, path, include_hidden: this.showHidden, file_num: 0 } })
   }
@@ -300,8 +333,8 @@ export class FileBrowser extends Emitter<Events> {
       case 'error': {
         const job = this.jobs.get(fr.error.id)
         if (job) {
-          job.transfer.error = fr.error.error || 'Transfer failed'
-          this.finish(job, 'error')
+          // Peers go on with the next file after an error, so tell them to stop.
+          this.fail(job, new Error(fr.error.error || 'Transfer failed'))
         } else if (!fr.error.id) {
           this.emit('error', fr.error.error || 'File operation failed')
         }
@@ -343,8 +376,13 @@ export class FileBrowser extends Emitter<Events> {
     const job = this.jobs.get(dg.id)
     if (!job) return
     if (job.kind === 'download') {
-      // Always fetch the whole file; the browser has no local copy to resume from.
-      this.session.fileAction({ send_confirm: { id: dg.id, file_num: dg.file_num ?? 0, offset_blk: 0 } })
+      const num: number = dg.file_num ?? 0
+      job.sizes.set(num, Number(dg.file_size ?? 0))
+      // Ask for the next file only once the previous ones are written, so a slow disk
+      // holds the peer back. Always fetch the whole file; there is no local copy to resume from.
+      job.queue = job.queue.then(() => {
+        if (job.transfer.state === 'running') this.session.fileAction({ send_confirm: { id: dg.id, file_num: num, offset_blk: 0 } })
+      })
     } else {
       // The remote file already exists and differs.
       const num: number = dg.file_num ?? 0
@@ -364,7 +402,18 @@ export class FileBrowser extends Emitter<Events> {
 
   private onBlock(b: Msg) {
     const job = this.jobs.get(b.id)
-    if (job?.kind === 'download') job.queue = job.queue.then(() => this.writeBlock(job, b)).catch((e) => this.fail(job, e))
+    if (job?.kind !== 'download') return
+    const size: number = b.data?.length ?? 0
+    job.backlog += size
+    // Browsers cannot pause a WebSocket, so give up before the page runs out of memory.
+    if (job.backlog > MAX_WRITE_BACKLOG) {
+      this.fail(job, new Error('Data arrives faster than it can be saved here'))
+      return
+    }
+    job.queue = job.queue
+      .then(() => this.writeBlock(job, b))
+      .catch((e) => this.fail(job, e))
+      .then(() => void (job.backlog -= size))
   }
 
   private async writeBlock(job: DownloadJob, b: Msg) {
@@ -375,7 +424,7 @@ export class FileBrowser extends Emitter<Events> {
       const entry = job.files[num]
       if (!entry || num < job.nextNum) throw new Error('The remote side sent data for an unexpected file')
       const path = job.singleName !== null ? [job.singleName] : safeParts(entry.name)
-      job.current = { num, writer: await job.sink.open(path) }
+      job.current = { num, writer: await job.sink.open(path), received: 0 }
     }
     let data: Uint8Array = b.data ?? new Uint8Array()
     if (!data.length) {
@@ -387,13 +436,21 @@ export class FileBrowser extends Emitter<Events> {
     await job.current.writer.write(data)
     // Cancelled while writing: finish() has queued the clean-up.
     if (job.transfer.state !== 'running') return
+    job.current.received += data.length
     job.transfer.doneBytes += data.length
     this.emit('transfer', job.transfer)
   }
 
+  /** Commit the current file, but only if all of it arrived. */
   private async closeCurrent(job: DownloadJob) {
     const c = job.current
     if (!c) return
+    // More than announced is fine: the file grew while it was being read.
+    const expected = job.sizes.get(c.num) ?? job.files[c.num].size
+    if (c.received < expected) {
+      const name = job.singleName ?? job.files[c.num].name
+      throw new Error(`“${name}” is incomplete: received ${c.received} of ${expected} bytes`)
+    }
     await c.writer.close()
     job.nextNum = c.num + 1
     job.current = null
@@ -403,6 +460,9 @@ export class FileBrowser extends Emitter<Events> {
     if (job.transfer.state !== 'running') return
     try {
       await this.closeCurrent(job)
+      if (job.nextNum < job.files.length || !job.files.length) {
+        throw new Error(`The remote side stopped after ${job.nextNum} of ${job.files.length} files`)
+      }
       this.finish(job, 'done')
     } catch (e) {
       this.fail(job, e)
@@ -467,8 +527,9 @@ export class FileBrowser extends Emitter<Events> {
         this.session.send({ file_response: { block: { id, file_num: fileNum, data, compressed: false } } })
         job.transfer.doneBytes += data.length
         this.emit('transfer', job.transfer)
-        // Yield so the UI and the socket keep up with large files.
-        await new Promise((r) => setTimeout(r, 0))
+        // Yield to the UI, and wait for the socket so a large file does not pile up in memory.
+        do await new Promise((r) => setTimeout(r, this.session.sendBacklog > MAX_SOCKET_BACKLOG ? 20 : 0))
+        while (this.session.sendBacklog > MAX_SOCKET_BACKLOG && job.transfer.state === 'running')
       }
     } catch (e) {
       this.fail(job, e)
@@ -489,7 +550,9 @@ export class FileBrowser extends Emitter<Events> {
   private finish(job: DownloadJob | UploadJob, state: Transfer['state']) {
     if (job.transfer.state !== 'running') return
     job.transfer.state = state
-    if (state === 'done') job.transfer.doneBytes = job.transfer.totalBytes || job.transfer.doneBytes
+    // A file can have changed size since the listing; what arrived is the truth.
+    if (state === 'done' && job.kind === 'download') job.transfer.totalBytes = job.transfer.doneBytes
+    else if (state === 'done') job.transfer.doneBytes = job.transfer.totalBytes
     this.jobs.delete(job.transfer.id)
     if (job.kind === 'download' && state !== 'done') {
       // Do not leave a half-written file behind.

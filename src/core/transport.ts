@@ -64,6 +64,11 @@ export class Transport {
     return this.keys !== null
   }
 
+  /** bytes handed to send() that the browser has not sent yet */
+  get backlog() {
+    return this.ws.bufferedAmount
+  }
+
   send(bytes: Uint8Array) {
     if (this.closedError) throw this.closedError
     let out = bytes

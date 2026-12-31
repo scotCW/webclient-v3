@@ -11,6 +11,9 @@ const CODEC_STRINGS: Record<CodecName, string[]> = {
   h265: ['hev1.1.6.L153.B0', 'hvc1.1.6.L123.B0'],
 }
 
+/** frames waiting in the decoder before skipping ahead to a new key frame */
+const MAX_DECODE_QUEUE = 20
+
 const UNION_TO_CODEC: Record<string, CodecName> = {
   vp9s: 'vp9',
   vp8s: 'vp8',
@@ -64,6 +67,7 @@ export class VideoStream {
 
   private chain: Promise<void> = Promise.resolve()
   private lastKeyRequest = 0
+  private keyTimer: ReturnType<typeof setTimeout> | undefined
 
   /** Queue a VideoFrame message; frames are handled strictly in order. */
   push(videoFrame: Msg): Promise<void> {
@@ -71,10 +75,18 @@ export class VideoStream {
     return this.chain
   }
 
+  /** Ask for a key frame, at most once a second; an early request is sent when its time comes. */
   private requestKeyFrame() {
-    const now = Date.now()
-    if (now - this.lastKeyRequest < 1000) return
-    this.lastKeyRequest = now
+    if (this.keyTimer) return
+    const wait = this.lastKeyRequest + 1000 - Date.now()
+    if (wait > 0) {
+      this.keyTimer = setTimeout(() => {
+        this.keyTimer = undefined
+        if (this.waitingForKey) this.requestKeyFrame()
+      }, wait)
+      return
+    }
+    this.lastKeyRequest = Date.now()
     this.onNeedKeyFrame()
   }
 
@@ -94,8 +106,13 @@ export class VideoStream {
         continue
       }
       this.waitingForKey = false
-      // Drop frames rather than build up latency when the decoder falls behind.
-      if (!key && decoder.decodeQueueSize > 8) continue
+      // When the decoder falls behind, skip ahead instead of building up latency. Every
+      // delta frame needs the ones before it, so nothing can be shown until the next key frame.
+      if (!key && decoder.decodeQueueSize > MAX_DECODE_QUEUE) {
+        this.waitingForKey = true
+        this.requestKeyFrame()
+        continue
+      }
       try {
         decoder.decode(
           new EncodedVideoChunk({
@@ -141,6 +158,8 @@ export class VideoStream {
   }
 
   close() {
+    clearTimeout(this.keyTimer)
+    this.keyTimer = undefined
     if (this.decoder && this.decoder.state !== 'closed') {
       try {
         this.decoder.close()

@@ -3,7 +3,7 @@ import { useEffect, useState } from 'preact/hooks'
 import { accessToken } from '../api/client'
 import { loadServerConfig } from '../core/config'
 import { PeerSummary, Session } from '../core/session'
-import { loadPrefs, rememberPeer } from '../store/prefs'
+import { Prefs, loadPrefs, rememberPeer } from '../store/prefs'
 import { CodeDialog, InsecureDialog, PasswordDialog } from './components/Dialog'
 import { SessionTab, useApp } from './state'
 
@@ -11,9 +11,9 @@ export type Phase = 'connecting' | 'insecure' | 'password' | 'twoFactor' | 'read
 
 /**
  * Create a session for a tab and track its login state. `attempt` changes
- * recreate it (reconnect).
+ * recreate it (reconnect); `sessionPrefs` supplies the options each time.
  */
-export function useSession(tab: SessionTab, attempt: number) {
+export function useSession(tab: SessionTab, attempt: number, sessionPrefs: () => Prefs = loadPrefs) {
   const app = useApp()
   const [session, setSession] = useState<Session | null>(null)
   const [phase, setPhase] = useState<Phase>('connecting')
@@ -25,7 +25,7 @@ export function useSession(tab: SessionTab, attempt: number) {
   useEffect(() => {
     const server = loadServerConfig()
     if (tab.server) Object.assign(server, { idServer: tab.server.idServer, key: tab.server.key || server.key, relayServer: tab.server.relayServer })
-    const s = new Session(tab.peerId, tab.kind, server, tab.shared ? '' : accessToken(), loadPrefs(), tab.preset ?? null)
+    const s = new Session(tab.peerId, tab.kind, server, tab.shared ? '' : accessToken(), sessionPrefs(), tab.preset ?? null)
     setSession(s)
     if (import.meta.env.DEV) (window as unknown as { __session: Session }).__session = s
     setPhase('connecting')

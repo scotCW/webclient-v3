@@ -14,8 +14,8 @@ import {
   X,
 } from 'lucide-preact'
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { MouseType, buttonBit, keyEventFor, modifiersOf } from '../core/input'
-import type { DisplayInfo } from '../core/session'
+import { PressedInputs, keyEventFor, modifiersOf } from '../core/input'
+import type { DisplayInfo, Session } from '../core/session'
 import { Prefs, loadPrefs } from '../store/prefs'
 import { Dialog } from './components/Dialog'
 import { SessionTab, useApp } from './state'
@@ -29,18 +29,39 @@ interface Toast {
 export function RemoteView(props: { tab: SessionTab; active: boolean }) {
   const app = useApp()
   const [attempt, setAttempt] = useState(0)
-  const { session, phase, status, closedReason, peer, loginUi, insecure } = useSession(props.tab, attempt)
+  const prefs = useRef<Prefs>(loadPrefs())
+  const sessionRef = useRef<Session | null>(null)
+  const activeRef = useRef(props.active)
+  activeRef.current = props.active
+  const [inputs] = useState(() => new PressedInputs(() => sessionRef.current))
+  const pendingPaste = useRef<Record<string, unknown> | null>(null)
+  /** Release everything held on the remote side and drop a paste that is still waiting. */
+  const releaseInputs = () => {
+    pendingPaste.current = null
+    inputs.releaseAll()
+  }
+  // Before useSession, so that closing the tab releases inputs while the session is still open.
+  useEffect(() => releaseInputs, [])
+
+  // A reconnect keeps what was chosen in the toolbar; everything else follows the saved settings.
+  const { session, phase, status, closedReason, peer, loginUi, insecure } = useSession(props.tab, attempt, () => {
+    if (attempt > 0) {
+      const { imageQuality, codec, disableAudio, viewOnly, showRemoteCursor, customFps } = prefs.current
+      prefs.current = { ...loadPrefs(), imageQuality, codec, disableAudio, viewOnly, showRemoteCursor, customFps }
+    }
+    return prefs.current
+  })
+  sessionRef.current = session
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const screenRef = useRef<HTMLDivElement>(null)
   const viewRef = useRef<HTMLDivElement>(null)
-  const prefs = useRef<Prefs>(loadPrefs())
   const [scale, setScale] = useState<Prefs['scale']>(prefs.current.scale)
   const [quality, setQuality] = useState<Prefs['imageQuality']>(prefs.current.imageQuality)
   const [codec, setCodec] = useState<Prefs['codec']>(prefs.current.codec)
   const [muted, setMuted] = useState(prefs.current.disableAudio)
   const [viewOnly, setViewOnly] = useState(prefs.current.viewOnly)
   const [showCursor, setShowCursor] = useState(prefs.current.showRemoteCursor)
-  const [privacy, setPrivacy] = useState(false)
+  const [privacy, setPrivacy] = useState({ on: false, pending: false })
   const [display, setDisplay] = useState(0)
   const [displays, setDisplays] = useState<DisplayInfo[]>([])
   const [cursor, setCursor] = useState('default')
@@ -52,10 +73,8 @@ export function RemoteView(props: { tab: SessionTab; active: boolean }) {
   const [fullscreen, setFullscreen] = useState(false)
   const [codecLabel, setCodecLabel] = useState('')
   const [fps, setFps] = useState(0)
-  const pendingPaste = useRef<Record<string, unknown> | null>(null)
   const [pasteBox, setPasteBox] = useState(false)
   const wheelAcc = useRef({ x: 0, y: 0 })
-  const buttons = useRef(0)
 
   const toast = (text: string) => {
     const id = Date.now() + Math.random()
@@ -66,6 +85,7 @@ export function RemoteView(props: { tab: SessionTab; active: boolean }) {
   // Session events specific to the remote view.
   useEffect(() => {
     if (!session) return
+    setPrivacy({ on: false, pending: false })
     let frames = 0
     const timer = setInterval(() => {
       setFps(frames)
@@ -89,7 +109,12 @@ export function RemoteView(props: { tab: SessionTab; active: boolean }) {
       }),
       session.on('cursor', setCursor),
       session.on('clipboard', (text) => {
-        if (prefs.current.disableClipboard) return
+        // Only the session in front may change the local clipboard.
+        if (prefs.current.disableClipboard || !activeRef.current) return
+        if (!document.hasFocus()) {
+          toast('Remote clipboard changed, but not copied here because this page was in the background')
+          return
+        }
         navigator.clipboard?.writeText(text).then(
           () => undefined,
           () => toast('Remote clipboard updated (click the page to allow clipboard access)'),
@@ -104,6 +129,7 @@ export function RemoteView(props: { tab: SessionTab; active: boolean }) {
         toast([title, text].filter(Boolean).join(': ') || type)
       }),
       session.on('notice', toast),
+      session.on('privacy', (on, pending) => setPrivacy({ on, pending })),
       session.on('permission', (name, enabled) => toast(`Remote ${enabled ? 'allowed' : 'blocked'} ${name}`)),
       session.on('display', (idx, info) => {
         setDisplays((d) => {
@@ -139,6 +165,20 @@ export function RemoteView(props: { tab: SessionTab; active: boolean }) {
     return () => document.removeEventListener('fullscreenchange', onFs)
   }, [])
 
+  // Releases that happen while the page is not looking never arrive here.
+  useEffect(() => {
+    const onHidden = () => document.hidden && releaseInputs()
+    window.addEventListener('blur', releaseInputs)
+    document.addEventListener('visibilitychange', onHidden)
+    return () => {
+      window.removeEventListener('blur', releaseInputs)
+      document.removeEventListener('visibilitychange', onHidden)
+    }
+  }, [])
+  useEffect(() => {
+    if (!props.active || phase !== 'ready') releaseInputs()
+  }, [props.active, phase])
+
   // ------------------------------------------------------------- input
 
   const remotePoint = (e: { clientX: number; clientY: number }) => {
@@ -166,7 +206,9 @@ export function RemoteView(props: { tab: SessionTab; active: boolean }) {
   const onPointerMove = (e: PointerEvent) => {
     if (!canInput()) return
     const p = remotePoint(e)
-    if (p) session!.sendMouse(MouseType.Move, buttons.current, p.x, p.y, modifiersOf(e))
+    // Buttons pressed somewhere else on the page are not ours to press.
+    if (inputs.heldButtons) inputs.setButtons(e.buttons, p, modifiersOf(e))
+    if (p) inputs.move(p, modifiersOf(e))
   }
 
   const onPointerDown = (e: PointerEvent) => {
@@ -177,17 +219,12 @@ export function RemoteView(props: { tab: SessionTab; active: boolean }) {
     if (!p) return
     e.preventDefault()
     ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
-    const bit = buttonBit(e.button)
-    buttons.current |= bit
-    session!.sendMouse(MouseType.Down, bit, p.x, p.y, modifiersOf(e))
+    inputs.setButtons(e.buttons, p, modifiersOf(e))
   }
 
   const onPointerUp = (e: PointerEvent) => {
     if (!canInput()) return
-    const p = remotePoint(e) ?? { x: 0, y: 0 }
-    const bit = buttonBit(e.button)
-    buttons.current &= ~bit
-    session!.sendMouse(MouseType.Up, bit, p.x, p.y, modifiersOf(e))
+    if (inputs.heldButtons) inputs.setButtons(e.buttons, remotePoint(e), modifiersOf(e))
   }
 
   const onWheel = (e: WheelEvent) => {
@@ -210,24 +247,23 @@ export function RemoteView(props: { tab: SessionTab; active: boolean }) {
 
   const onKey = (down: boolean) => (e: KeyboardEvent) => {
     if (!canInput()) return
-    // Keep a few browser shortcuts working locally only with the toolbar's help.
-    const ke = keyEventFor(e, down)
-    if (!ke) return
     if (down && (e.ctrlKey || e.metaKey) && e.code === 'KeyV' && !prefs.current.disableClipboard) {
       // Let the browser fire its paste event, which carries the local clipboard
       // without needing clipboard-read permission; send it before the keystroke.
+      // It goes out as a complete key press, because the key may be up again by then.
+      const ke = keyEventFor(e, true)
+      if (!ke) return
       pendingPaste.current = ke
       setTimeout(() => {
-        if (pendingPaste.current === ke) {
-          pendingPaste.current = null
-          session!.sendKey(ke)
-        }
+        if (pendingPaste.current !== ke) return
+        pendingPaste.current = null
+        inputs.tap(ke)
       }, 300)
       return
     }
+    if (!inputs.key(e, down)) return
     e.preventDefault()
     e.stopPropagation()
-    session!.sendKey(ke)
   }
 
   const onPaste = (e: ClipboardEvent) => {
@@ -236,9 +272,12 @@ export function RemoteView(props: { tab: SessionTab; active: boolean }) {
     e.preventDefault()
     if (text && canInput()) session!.sendClipboard(text)
     if (ke) {
-      pendingPaste.current = null
       // Give the remote side a moment to take the new clipboard before pasting.
-      setTimeout(() => session?.sendKey(ke), 50)
+      setTimeout(() => {
+        if (pendingPaste.current !== ke) return
+        pendingPaste.current = null
+        inputs.tap(ke)
+      }, 50)
     }
   }
 
@@ -370,6 +409,7 @@ export function RemoteView(props: { tab: SessionTab; active: boolean }) {
                   </button>
                   <button
                     onClick={() => {
+                      releaseInputs()
                       setViewOnly(!viewOnly)
                       session?.setOption('disable_keyboard', !viewOnly)
                     }}
@@ -385,13 +425,9 @@ export function RemoteView(props: { tab: SessionTab; active: boolean }) {
                     {showCursor ? '✓ ' : ''}Show remote cursor
                   </button>
                   {peer?.features.privacyMode && (
-                    <button
-                      onClick={() => {
-                        setPrivacy(!privacy)
-                        session?.togglePrivacyMode(!privacy)
-                      }}
-                    >
-                      {privacy ? '✓ ' : ''}Privacy mode
+                    <button disabled={privacy.pending} onClick={() => session?.togglePrivacyMode(!privacy.on)}>
+                      {privacy.on ? '✓ ' : ''}Privacy mode
+                      {privacy.pending ? (privacy.on ? ' (turning off…)' : ' (turning on…)') : ''}
                     </button>
                   )}
                   <div class="menu-label">FPS limit</div>
@@ -453,6 +489,7 @@ export function RemoteView(props: { tab: SessionTab; active: boolean }) {
         onKeyDown={onKey(true)}
         onKeyUp={onKey(false)}
         onPaste={onPaste}
+        onBlur={releaseInputs}
         onContextMenu={(e) => e.preventDefault()}
       >
         <canvas
@@ -463,6 +500,8 @@ export function RemoteView(props: { tab: SessionTab; active: boolean }) {
           onPointerMove={onPointerMove}
           onPointerDown={onPointerDown}
           onPointerUp={onPointerUp}
+          onPointerCancel={() => inputs.setButtons(0, null)}
+          onLostPointerCapture={() => inputs.setButtons(0, null)}
           onWheel={onWheel}
         />
         <SessionOverlay

@@ -38,6 +38,8 @@ export function FileManager(props: { tab: SessionTab; active: boolean }) {
   const [attempt, setAttempt] = useState(0)
   const { session, phase, status, closedReason, peer, loginUi, insecure } = useSession(props.tab, attempt)
   const browser = useRef<FileBrowser | null>(null)
+  /** transfer ids go on after a reconnect, so the list keeps the earlier ones apart */
+  const lastId = useRef(0)
   const [path, setPath] = useState('')
   const [pathInput, setPathInput] = useState('')
   const [entries, setEntries] = useState<RemoteEntry[]>([])
@@ -51,7 +53,7 @@ export function FileManager(props: { tab: SessionTab; active: boolean }) {
 
   useEffect(() => {
     if (!session) return
-    const fb = new FileBrowser(session)
+    const fb = new FileBrowser(session, undefined, lastId.current + 1)
     browser.current = fb
     const offs = [
       fb.on('dir', (p, list) => {
@@ -65,8 +67,10 @@ export function FileManager(props: { tab: SessionTab; active: boolean }) {
       fb.on('error', setError),
     ]
     return () => {
-      offs.forEach((off) => off())
+      // First, so that transfers it ends are still shown.
       fb.dispose()
+      offs.forEach((off) => off())
+      lastId.current = fb.lastId
       browser.current = null
     }
   }, [session])
